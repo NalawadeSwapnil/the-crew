@@ -2,20 +2,28 @@
 # Main Streamlit application for "The Crew".
 # Renders the UI, handles user input, calls the router and agents,
 # and displays responses styled with each agent's colour.
+#
+# Special behaviours:
+#   Cyrus  — live BBC news headlines are fetched and injected as context
+#   Juno   — user's location (auto-detected via browser or manually entered)
+#            is injected so recommendations are relevant to where they are
 
 import html
+import requests
 import streamlit as st
+from streamlit_js_eval import get_geolocation
 
 from agents import AGENTS, get_agent, DEFAULT_AGENT_ID
 from router import route_message
 from groq_client import generate_agent_response
+from news_fetcher import fetch_top_headlines
 
 # ── Page config (must be the very first Streamlit call) ───────
 st.set_page_config(
     page_title="The Crew",
     page_icon="👥",
     layout="centered",
-    initial_sidebar_state="collapsed",
+    initial_sidebar_state="expanded",
 )
 
 # ── Global CSS ────────────────────────────────────────────────
@@ -148,7 +156,6 @@ html, body, [data-testid="stAppViewContainer"], .stApp {
 
 /* ── Hide Streamlit chrome ── */
 #MainMenu, footer, header { visibility: hidden; }
-[data-testid="collapsedControl"] { display: none; }
 </style>
 """,
     unsafe_allow_html=True,
@@ -157,6 +164,93 @@ html, body, [data-testid="stAppViewContainer"], .stApp {
 # ── Session state init ────────────────────────────────────────
 if "messages" not in st.session_state:
     st.session_state.messages = []
+
+if "user_location" not in st.session_state:
+    st.session_state.user_location = ""
+
+if "location_locked" not in st.session_state:
+    # Once we auto-detect, we stop asking the browser every rerun
+    st.session_state.location_locked = False
+
+
+# ── Location helpers ──────────────────────────────────────────
+
+def reverse_geocode(lat: float, lon: float) -> str:
+    """Convert lat/lon to a human-readable city name using OpenStreetMap Nominatim."""
+    try:
+        url = f"https://nominatim.openstreetmap.org/reverse?lat={lat}&lon={lon}&format=json"
+        resp = requests.get(url, headers={"User-Agent": "TheCrew/1.0"}, timeout=5)
+        data = resp.json()
+        addr = data.get("address", {})
+        city = (
+            addr.get("city")
+            or addr.get("town")
+            or addr.get("village")
+            or addr.get("county")
+            or ""
+        )
+        country = addr.get("country", "")
+        return f"{city}, {country}".strip(", ")
+    except Exception:
+        return ""
+
+
+# ── Sidebar ───────────────────────────────────────────────────
+with st.sidebar:
+    st.markdown("### 👥 The Crew")
+
+    if st.button("🗑️ Clear chat", use_container_width=True):
+        st.session_state.messages = []
+        st.rerun()
+
+    st.markdown("---")
+
+    # ── Location widget ───────────────────────────────────────
+    st.markdown("**📍 Your Location**")
+    st.caption("Used by Juno for nearby recommendations.")
+
+    # Try browser geolocation — only until we have a location
+    if not st.session_state.location_locked:
+        geo = get_geolocation()
+        if geo and "coords" in geo:
+            lat = geo["coords"].get("latitude")
+            lon = geo["coords"].get("longitude")
+            if lat and lon:
+                detected = reverse_geocode(lat, lon)
+                if detected:
+                    st.session_state.user_location = detected
+                    st.session_state.location_locked = True
+
+    # Editable text field — user can always override
+    location_input = st.text_input(
+        label="Location",
+        value=st.session_state.user_location,
+        placeholder="e.g. London, UK  or  Mumbai, India",
+        label_visibility="collapsed",
+        key="location_text_input",
+    )
+
+    # Sync manual edits back to session state
+    if location_input != st.session_state.user_location:
+        st.session_state.user_location = location_input
+        st.session_state.location_locked = True  # user typed it — stop auto-detecting
+
+    if st.session_state.user_location:
+        st.success(f"📍 {st.session_state.user_location}", icon=None)
+    else:
+        st.info("Waiting for browser permission…")
+
+    st.markdown("---")
+
+    # ── Agent list ────────────────────────────────────────────
+    for ag in AGENTS.values():
+        st.markdown(
+            f"<span style='color:{ag['color']}'>{ag['emoji']} **{ag['name']}**</span>  \n"
+            f"<span style='color:#6B7280;font-size:0.8rem'>{ag['specialty']}</span>",
+            unsafe_allow_html=True,
+        )
+        st.markdown("")
+
 
 # ── Header ────────────────────────────────────────────────────
 st.markdown('<p class="crew-title">👥 The Crew</p>', unsafe_allow_html=True)
@@ -233,9 +327,37 @@ if prompt:
 
             for agent_id in agent_ids:
                 agent = get_agent(agent_id)
-                # Pass history minus the message we just appended
                 history = st.session_state.messages[:-1]
-                response = generate_agent_response(agent, prompt, history)
+
+                # Build extra context depending on which agent is responding
+                extra_context = ""
+
+                if agent_id == "cyrus":
+                    # Inject live news headlines so Cyrus talks about real current events
+                    headlines = fetch_top_headlines()
+                    if headlines:
+                        extra_context = headlines
+
+                elif agent_id == "juno":
+                    # Inject the user's location so Juno gives relevant local recs
+                    location = st.session_state.user_location.strip()
+                    if location:
+                        extra_context = (
+                            f"The user's current location is: {location}.\n"
+                            "Tailor all recommendations to this location. "
+                            "Suggest specific places, neighbourhoods, or districts "
+                            "that are actually in or near this city."
+                        )
+                    else:
+                        extra_context = (
+                            "The user's location is unknown. "
+                            "Ask them which city or neighbourhood they're in "
+                            "before giving recommendations."
+                        )
+
+                response = generate_agent_response(
+                    agent, prompt, history, extra_context=extra_context
+                )
                 st.session_state.messages.append(
                     {
                         "role": "assistant",
@@ -261,18 +383,3 @@ if prompt:
 
     # 3. Rerun so the new messages render with proper styling
     st.rerun()
-
-# ── Sidebar ───────────────────────────────────────────────────
-with st.sidebar:
-    st.markdown("### 👥 The Crew")
-    if st.button("🗑️ Clear chat", use_container_width=True):
-        st.session_state.messages = []
-        st.rerun()
-    st.markdown("---")
-    for ag in AGENTS.values():
-        st.markdown(
-            f"<span style='color:{ag['color']}'>{ag['emoji']} **{ag['name']}**</span>  \n"
-            f"<span style='color:#6B7280;font-size:0.8rem'>{ag['specialty']}</span>",
-            unsafe_allow_html=True,
-        )
-        st.markdown("")

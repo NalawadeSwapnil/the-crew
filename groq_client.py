@@ -3,6 +3,7 @@
 # Every function here does exactly one thing.
 
 import os
+import httpx
 from groq import Groq
 from dotenv import load_dotenv
 
@@ -19,7 +20,9 @@ def get_groq_client() -> Groq:
             "Create a .env file with GROQ_API_KEY=your_key_here. "
             "See .env.example for the exact format."
         )
-    return Groq(api_key=api_key)
+    # verify=False bypasses the Windows SSL certificate issue
+    http_client = httpx.Client(verify=False)
+    return Groq(api_key=api_key, http_client=http_client)
 
 
 def call_groq_api(
@@ -59,18 +62,26 @@ def generate_agent_response(
     agent: dict,
     user_message: str,
     chat_history: list = None,
+    extra_context: str = "",
 ) -> str:
     """
     Generate a response from a specific agent, with optional conversation context.
 
-    agent        — the agent dict from agents.py (must have 'system_prompt')
-    user_message — the user's latest message
-    chat_history — list of previous message dicts {"role": ..., "content": ...}
+    agent         — the agent dict from agents.py (must have 'system_prompt')
+    user_message  — the user's latest message
+    chat_history  — list of previous message dicts {"role": ..., "content": ...}
+    extra_context — additional context injected into the system prompt
+                    (used for live news headlines or user location)
     """
     client = get_groq_client()
 
+    # Combine the agent's base personality with any extra context (e.g. live news)
+    system = agent["system_prompt"]
+    if extra_context:
+        system = f"{system}\n\n{extra_context}"
+
     # Start with the agent's personality as the system message
-    messages = [{"role": "system", "content": agent["system_prompt"]}]
+    messages = [{"role": "system", "content": system}]
 
     # Append the last 6 turns of history so the agent has context
     if chat_history:
